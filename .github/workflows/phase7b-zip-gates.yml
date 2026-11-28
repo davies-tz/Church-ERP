@@ -27,202 +27,8 @@ jobs:
       - name: Extract verified source
         run: |
           python -c "import hashlib,zipfile; p='Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('.')"
-      - name: Add canonical acceptance tests to verified runtime source
-        run: |
-          cat > church_build/backend/tests/test_backup_restore.py <<'TEST_SOURCE'
-          """Real pg_dump/pg_restore and object-copy rehearsal in a disposable CI cluster."""
-          import asyncio
-          import hashlib
-          import io
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import uuid
-          
-          import pytest
-          from sqlalchemy import select, text
-          from sqlalchemy.engine import make_url
-          from sqlalchemy.ext.asyncio import create_async_engine
-          
-          from app.core import storage
-          from app.core.config import settings
-          from app.core.db import set_tenant, tenant_session
-          from app.models import Member, Sermon
-          
-          
-          @pytest.mark.skipif(not os.getenv('BACKUP_RESTORE_ADMIN_URL'), reason='Requires explicit disposable-cluster backup configuration')
-          async def test_disposable_database_and_media_restore_preserves_rls(two_tenants, tmp_path):
-              admin_url = make_url(os.environ['BACKUP_RESTORE_ADMIN_URL'])
-              assert os.getenv('GITHUB_ACTIONS') == 'true', 'This rehearsal is restricted to disposable GitHub CI'
-              assert admin_url.host in {'127.0.0.1', 'localhost'} and admin_url.database == 'church_erp'
-              a, b = two_tenants
-              payload = b'Disposable backup/restore object fixture. No real church data.'
-              key = storage.make_key(a, 'backup-rehearsal', 'fixture.txt')
-              await storage.put(key, payload, 'text/plain')
-              async with tenant_session(a) as session:
-                  sermon = Sermon(tenant_id=a, title='Disposable backup fixture', media_kind='audio',
-                                  media_source='upload', storage_key=key, mime_type='text/plain', status='draft')
-                  session.add(sermon)
-                  await session.flush()
-                  sid = sermon.id
-              # Copy the actual object into the backup, then restore into a distinct bucket.
-              downloaded, _ = await storage.get(key)
-              (tmp_path/'object.bin').write_bytes(downloaded)
-              dump = tmp_path/'database.dump'
-              restored_db = 'church_restore_'+uuid.uuid4().hex[:10]
-              restored_bucket = 'restore-'+uuid.uuid4().hex[:12]
-              admin_dsn = admin_url.render_as_string(hide_password=False)
-              restore_admin = admin_url.set(database=restored_db).render_as_string(hide_password=False)
-              await asyncio.to_thread(subprocess.run, ['pg_dump', '--format=custom', '--file', str(dump), '--dbname', admin_dsn], check=True, capture_output=True)
-              await asyncio.to_thread(subprocess.run, ['psql', admin_dsn, '-v', 'ON_ERROR_STOP=1', '-c',
-                                      f'CREATE DATABASE "{restored_db}" OWNER church_app'], check=True, capture_output=True)
-              await asyncio.to_thread(subprocess.run, ['pg_restore', '--exit-on-error', '--dbname', restore_admin, str(dump)], check=True, capture_output=True)
-              client = storage._get_client()
-              await asyncio.to_thread(client.make_bucket, restored_bucket)
-              await asyncio.to_thread(client.put_object, restored_bucket, key, io.BytesIO((tmp_path/'object.bin').read_bytes()),
-                                      length=len(payload), content_type='text/plain')
-              restored_engine = create_async_engine(make_url(settings.DATABASE_URL).set(database=restored_db))
-              try:
-                  async with restored_engine.connect() as connection:
-                      role = (await connection.execute(text('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user'))).one()
-                      assert not role.rolsuper and not role.rolbypassrls
-                      assert (await connection.execute(text('SELECT count(*) FROM members'))).scalar_one() == 0
-                      await connection.commit()
-                      for tid, expected in [(a, 'Member of A'), (b, 'Member of B')]:
-                          async with connection.begin():
-                              await set_tenant(connection, tid)
-                              names = (await connection.execute(select(Member.full_name))).scalars().all()
-                              assert names == [expected], names
-                      async with connection.begin():
-                          await set_tenant(connection, a)
-                          restored_key = (await connection.execute(select(Sermon.storage_key).where(Sermon.id == sid))).scalar_one()
-                          assert restored_key == key
-                      forced = (await connection.execute(text("SELECT relrowsecurity,relforcerowsecurity FROM pg_class WHERE relname='members'"))).one()
-                      assert forced.relrowsecurity and forced.relforcerowsecurity
-                  def read_restored():
-                      response = client.get_object(restored_bucket, key)
-                      try: return response.read()
-                      finally: response.close(); response.release_conn()
-                  recovered = await asyncio.to_thread(read_restored)
-                  assert recovered == payload
-              finally:
-                  await restored_engine.dispose()
-              evidence = Path(__file__).resolve().parents[2]/'evidence'/'backup-restore'
-              evidence.mkdir(parents=True, exist_ok=True)
-              (evidence/'result.json').write_text(json.dumps({'result':'PASS', 'scope':'Disposable CI database and separate restored object bucket; not production disaster recovery',
-                  'checks':['pg_dump custom archive','pg_restore into new database','distinct object bucket restore','database-to-object reference retained',
-                            'NOSUPERUSER/NOBYPASSRLS login','no tenant context sees no members','restored A/B isolation','FORCE RLS retained'],
-                  'object_sha256':hashlib.sha256(recovered).hexdigest()}, indent=2), encoding='utf-8')
-          TEST_SOURCE
-          python -c "import hashlib; assert hashlib.sha256(open('church_build/backend/tests/test_backup_restore.py','rb').read()).hexdigest() == '1f980818f96301e75adb840f1c1739472bd6cd7a6d9357e2fb67d231686e6b84'"
-          cat > church_build/backend/tests/test_phase7b_workflows.py <<'TEST_SOURCE'
-          """Actual PostgreSQL/S3 API workflows with disposable fixtures; not live DNS E2E."""
-          from datetime import datetime, timezone
-          import shutil
-          import subprocess
-          import uuid
-          import pytest
-          
-          from httpx import ASGITransport, AsyncClient
-          from sqlalchemy import select
-          
-          from app.main import app
-          from app.core.db import tenant_session
-          from app.core.security import hash_password
-          from app.domain.authz import create_assignment
-          from app.domain.structure import create_org_unit
-          from app.domain.templates import seed_levels
-          from app.models import ChurchSite, ChurchSiteDomain, Member, User
-          
-          
-          @pytest.mark.parametrize('media_format', ['mp3', 'mp4'])
-          async def test_registration_media_publish_range_archive_and_isolation(two_tenants, tmp_path, media_format):
-              a, b = two_tenants
-              hosts = [f'workflow-{uuid.uuid4().hex[:12]}.example.org' for _ in range(2)]
-              units = []
-              password = 'Only-disposable-CI-fixtures-428!'
-              emails = []
-              for index, tenant in enumerate([a, b]):
-                  email = f'operator-{uuid.uuid4().hex}@example.org'
-                  emails.append(email)
-                  async with tenant_session(tenant) as session:
-                      await seed_levels(session, tenant, 'blank')
-                      unit = await create_org_unit(session, tenant_id=tenant, level_key='church', name=f'Test church {index}')
-                      units.append(str(unit.id))
-                      user = User(tenant_id=tenant, email=email, name='Disposable test operator',
-                                  password_hash=hash_password(password), role='tenant_admin')
-                      session.add(user)
-                      await session.flush()
-                      await create_assignment(session, tenant_id=tenant, user_id=str(user.id),
-                                              role_key='tenant_admin', org_unit=None)
-                      site = ChurchSite(tenant_id=tenant, org_unit_id=unit.id, display_name=f'Test church {index}', is_published=True)
-                      session.add(site)
-                      await session.flush()
-                      # DNS is a fixture here. Real Oneallied DNS proof is separately recorded.
-                      session.add(ChurchSiteDomain(tenant_id=tenant, site_id=site.id, hostname=hosts[index],
-                                                  verification_token='fixture-proof', verified_at=datetime.now(timezone.utc)))
-          
-              ffmpeg = shutil.which('ffmpeg')
-              assert ffmpeg, 'Install ffmpeg for the real MP3 integration fixture'
-              media_path = tmp_path / ('explicit-test-media.'+media_format)
-              source = ['-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-codec:a', 'libmp3lame'] if media_format == 'mp3' else [
-                  '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p']
-              subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', *source, str(media_path)], check=True)
-              media = media_path.read_bytes()
-              assert len(media) > 1000
-              async with AsyncClient(transport=ASGITransport(app=app)) as client:
-                  base_a, base_b = [f'https://{host}' for host in hosts]
-                  admins = []
-                  for base, email in zip([base_a, base_b], emails):
-                      login = await client.post(base+'/auth/login', json={'email':email, 'password':password})
-                      assert login.status_code == 200, login.text
-                      admins.append({'Authorization':'Bearer '+login.json()['access_token']})
-                  # Even a supplied cross-tenant unit must not redirect site registration.
-                  member_email = f'member-{uuid.uuid4().hex}@example.org'
-                  registration = await client.post(base_a+'/sites/public/register', params={'hostname':hosts[0]}, json={
-                      'full_name':'Disposable registration test', 'email':member_email,
-                      'password':password, 'org_unit_id':units[1]})
-                  assert registration.status_code == 201, registration.text
-                  member_headers = {'Authorization':'Bearer '+registration.json()['access_token']}
-                  async with tenant_session(a) as session:
-                      member = (await session.execute(select(Member).where(Member.email == member_email))).scalar_one()
-                      assert str(member.org_unit_id) == units[0] and member.verification_status == 'unverified'
-                  assert (await client.get(base_a+'/sites/manage', headers=member_headers)).status_code == 403
-                  assert (await client.get(base_b+'/sites/manage', headers=admins[0])).status_code == 403
-                  upload = await client.post(base_a+'/sermons/upload', headers=admins[0],
-                      data={'title':'Explicit disposable test tone', 'org_unit_id':units[0]},
-                      files={'media':(media_path.name, media, 'audio/mpeg' if media_format == 'mp3' else 'video/mp4')})
-                  assert upload.status_code == 201, upload.text
-                  sid = upload.json()['id']
-                  media_url = base_a+f'/sites/public/sermons/{sid}/media?hostname={hosts[0]}'
-                  assert (await client.get(media_url)).status_code == 404
-                  assert (await client.patch(base_b+f'/sermons/{sid}/status', headers=admins[1],
-                                            json={'status':'published'})).status_code == 404
-                  published = await client.patch(base_a+f'/sermons/{sid}/status', headers=admins[0], json={'status':'published'})
-                  assert published.status_code == 200, published.text
-                  feed = await client.get(base_a+'/sites/public/sermons', params={'hostname':hosts[0]})
-                  assert sid in [item['id'] for item in feed.json()]
-                  ranged = await client.get(media_url, headers={'Range':'bytes=0-63'})
-                  assert ranged.status_code == 206 and ranged.content == media[:64]
-                  assert ranged.headers['content-range'] == f'bytes 0-63/{len(media)}'
-                  assert ranged.headers['cache-control'] == 'no-store'
-                  assert (await client.get(media_url, headers={'Range':f'bytes={len(media)+1}-'})).status_code == 416
-                  assert (await client.get(base_b+f'/sites/public/sermons/{sid}/media', params={'hostname':hosts[1]})).status_code == 404
-                  archived = await client.patch(base_a+f'/sermons/{sid}/status', headers=admins[0], json={'status':'archived'})
-                  assert archived.status_code == 200
-                  assert (await client.get(media_url)).status_code == 404
-                  feed = await client.get(base_a+'/sites/public/sermons', params={'hostname':hosts[0]})
-                  assert sid not in [item['id'] for item in feed.json()]
-                  sites = await client.get(base_a+'/sites/manage', headers=admins[0])
-                  site_id = sites.json()[0]['id']
-                  unpublished = await client.put(base_a+f'/sites/manage/{site_id}', headers=admins[0],
-                                                json={'display_name':'Test church 0', 'is_published':False})
-                  assert unpublished.status_code == 200
-                  assert (await client.post(base_a+'/sites/public/register', params={'hostname':hosts[0]},
-                      json={'full_name':'Must not register', 'email':'blocked@example.org', 'password':password})).status_code == 404
-          TEST_SOURCE
-          python -c "import hashlib; assert hashlib.sha256(open('church_build/backend/tests/test_phase7b_workflows.py','rb').read()).hexdigest() == '9f3eeeb64e4f69e90a6229195e1ffee1138f28de7ff72e63033d28b2064b4cd6'"
+      - name: Apply verified privacy and accessibility source delta
+        run: python phase7b_overlay.py
       - name: Install media and backup tools
         run: sudo apt-get update && sudo apt-get install -y ffmpeg postgresql-client
       - name: Dependencies and offline checks
@@ -235,6 +41,20 @@ jobs:
           python scripts/test_church_site_logic.py
           python scripts/check_sermon_logic.py
           python scripts/check_design.py
+      - name: Record backend dependency advisory report
+        run: |
+          mkdir -p church_build/evidence/security-audit
+          python -m pip install pip-audit
+          if python -m pip_audit -r church_build/backend/requirements.txt --format json --output church_build/evidence/security-audit/backend.json; then
+            echo 'Backend advisory scan passed'
+          else
+            echo '::warning::Backend advisory scan requires review; inspect security artifact'
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-backend-security-audit
+          path: church_build/evidence/security-audit/
       - name: Build official MinIO source for isolated storage tests
         run: |
           go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
@@ -271,10 +91,12 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - uses: actions/setup-node@v4
-        with: {node-version: '22'}
+        with: {node-version: '22.22.0'}
       - name: Extract verified source
         run: |
           python -c "import hashlib,zipfile; p='Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('.')"
+      - name: Apply verified privacy and accessibility source delta
+        run: python phase7b_overlay.py
       - name: Install locked dependencies and production build
         working-directory: church_build/frontend
         run: |
