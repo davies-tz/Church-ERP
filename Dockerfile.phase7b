@@ -5,7 +5,7 @@ COPY Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip /tmp/
 RUN python -c "import hashlib,zipfile; p='/tmp/source.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('/source')"
 
 COPY phase7b_overlay.py /source/phase7b_overlay.py
-RUN echo "9ee4eee7035d3bfa6e0da5114d9d91855392beb1351e196eabbb95c440e95294  phase7b_overlay.py" | sha256sum -c - && python phase7b_overlay.py
+RUN echo "93834b2c9ddc8e06ddf4caa58e2b25f82798fa68fe7cdf7dab5ac02bd10be60e  phase7b_overlay.py" | sha256sum -c - && python phase7b_overlay.py
 
 FROM node:22-slim AS frontend
 WORKDIR /build
