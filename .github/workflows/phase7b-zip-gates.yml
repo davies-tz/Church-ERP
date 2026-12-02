@@ -142,6 +142,7 @@ jobs:
     env:
       CLAMAV_REAL_TESTS: "1"
       CLAMAV_DATABASE_DIR: /var/lib/clamav
+      CLAMSCAN_EXECUTABLE: /usr/local/bin/clamscan
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -155,16 +156,43 @@ jobs:
         run: |
           mkdir -p church_build/evidence/clamav
           python -c "import json,pathlib; pathlib.Path('church_build/evidence/clamav/actual-scanner-result.json').write_text(json.dumps({'result':'UNAVAILABLE','scope':'Actual ClamAV fixture acceptance not yet passed','note':'Installation, official-signature update or scanner test must pass before acceptance'}))"
-      - name: Install actual ClamAV and update official signatures
+      - name: Verify and install vendor-signed ClamAV 1.5.5
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clamav clamav-freshclam
-          sudo systemctl stop clamav-freshclam.service || true
-          if ! timeout 600 sudo freshclam --stdout; then
+          sudo apt-get install -y ca-certificates curl gnupg
+          vendor_dir="$RUNNER_TEMP/clamav-vendor"
+          mkdir -p "$vendor_dir"
+          package="$vendor_dir/clamav-1.5.5.linux.x86_64.deb"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 2 https://www.clamav.net/downloads/production/clamav-1.5.5.linux.x86_64.deb --output "$package"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 2 https://www.clamav.net/downloads/production/clamav-1.5.5.linux.x86_64.deb.sig --output "$package.sig"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 2 https://raw.githubusercontent.com/Cisco-Talos/clamav-documentation/main/src/manual/cisco-talos.gpg --output "$vendor_dir/cisco-talos.gpg"
+          export GNUPGHOME="$vendor_dir/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          primary_count=$(gpg --batch --show-keys --with-colons "$vendor_dir/cisco-talos.gpg" | awk -F: '$1=="pub" {n++} END {print n+0}')
+          fingerprint=$(gpg --batch --show-keys --with-colons "$vendor_dir/cisco-talos.gpg" | awk -F: '$1=="fpr" {print $10; exit}')
+          test "$primary_count" = 1
+          test "$fingerprint" = 5BADCA2665EF59DCF8A23D8B707F0DB480836771
+          printf '%s\n' "$fingerprint" > church_build/evidence/clamav/vendor-key-fingerprint.txt
+          gpg --batch --import "$vendor_dir/cisco-talos.gpg"
+          gpg --batch --status-fd=1 --verify "$package.sig" "$package" | tee church_build/evidence/clamav/package-signature-status.txt
+          sha256sum "$package" | awk '{print $1}' > church_build/evidence/clamav/vendor-package-sha256.txt
+          dpkg-deb --field "$package" Version | tee church_build/evidence/clamav/vendor-package-version.txt
+          sudo dpkg --install "$package"
+          /usr/local/bin/clamscan --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
+          /usr/local/bin/freshclam --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
+      - name: Configure FreshClam and fetch official signed databases
+        run: |
+          set -euo pipefail
+          if ! getent group clamav >/dev/null; then sudo groupadd --system clamav; fi
+          if ! id -u clamav >/dev/null 2>&1; then sudo useradd --system --gid clamav --home-dir /var/lib/clamav --shell /usr/sbin/nologin clamav; fi
+          sudo install -d -o clamav -g clamav -m 755 /var/lib/clamav
+          printf '%s\n' 'DatabaseOwner clamav' 'DatabaseDirectory /var/lib/clamav' 'DatabaseMirror database.clamav.net' 'DNSDatabaseInfo current.cvd.clamav.net' 'ScriptedUpdates yes' 'TestDatabases yes' 'Bytecode yes' > "$RUNNER_TEMP/freshclam-phase7b.conf"
+          if ! timeout 600 sudo /usr/local/bin/freshclam --config-file="$RUNNER_TEMP/freshclam-phase7b.conf" --stdout; then
             echo '::error::Official ClamAV signatures unavailable; actual antivirus acceptance has not passed'
             exit 1
           fi
-          clamscan --version | tee church_build/evidence/clamav/installed-version.txt
+          /usr/local/bin/clamscan --database=/var/lib/clamav --version | tee church_build/evidence/clamav/installed-version.txt
       - name: Install backend test dependencies
         run: python -m pip install -r church_build/backend/requirements.txt
       - name: Real fresh-signature clean and standardized detection tests
