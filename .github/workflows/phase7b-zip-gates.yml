@@ -30,7 +30,12 @@ jobs:
       - name: Apply verified privacy and accessibility source delta
         run: python phase7b_overlay.py
       - name: Install media and backup tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg postgresql-client
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg postgresql-client-16 age
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          command -v age
+          command -v age-keygen
+          age --version
       - name: Dependencies and offline checks
         working-directory: church_build
         run: |
@@ -73,7 +78,8 @@ jobs:
         working-directory: church_build/backend
         run: |
           alembic upgrade head
-          python -m pytest -v
+          mkdir -p ../evidence/backend-suite
+          python -m pytest -v --junitxml=../evidence/backend-suite/results.xml
       - name: Isolated migration rollback and re-upgrade
         working-directory: church_build/backend
         run: |
@@ -84,6 +90,11 @@ jobs:
         with:
           name: phase7b-backup-restore-evidence
           path: church_build/evidence/backup-restore/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-backend-suite-including-real-age
+          path: church_build/evidence/backend-suite/
   frontend:
     runs-on: ubuntu-24.04
     steps:
@@ -108,8 +119,59 @@ jobs:
           python -m pip install -r scripts/requirements-browser.txt
           python -m playwright install --with-deps chromium
           python scripts/test_phase7b_browser.py
+      - name: Install pinned axe-core acceptance engine
+        run: npm install --prefix "$RUNNER_TEMP/phase7b-axe" --no-save --ignore-scripts --no-audit --no-fund axe-core@4.11.0
+      - name: Rendered EN-SW accessibility fixture audit with actual axe-core
+        working-directory: church_build
+        env:
+          AXE_CORE_PATH: ${{ runner.temp }}/phase7b-axe/node_modules/axe-core/axe.min.js
+        run: python scripts/audit_phase7b_accessibility.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-accessibility-axe-4.11
+          path: church_build/evidence/accessibility-audit/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: phase7b-browser-contracts
           path: church_build/evidence/browser-contracts/
+  scanner-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLAMAV_REAL_TESTS: "1"
+      CLAMAV_DATABASE_DIR: /var/lib/clamav
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Extract verified source
+        run: |
+          python -c "import hashlib,zipfile; p='Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('.')"
+      - name: Apply identical checksum-verified source overlay
+        run: python phase7b_overlay.py
+      - name: Prepare actual scanner evidence
+        run: |
+          mkdir -p church_build/evidence/clamav
+          python -c "import json,pathlib; pathlib.Path('church_build/evidence/clamav/actual-scanner-result.json').write_text(json.dumps({'result':'UNAVAILABLE','scope':'Actual ClamAV fixture acceptance not yet passed','note':'Installation, official-signature update or scanner test must pass before acceptance'}))"
+      - name: Install actual ClamAV and update official signatures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          if ! timeout 600 sudo freshclam --stdout; then
+            echo '::error::Official ClamAV signatures unavailable; actual antivirus acceptance has not passed'
+            exit 1
+          fi
+          clamscan --version | tee church_build/evidence/clamav/installed-version.txt
+      - name: Install backend test dependencies
+        run: python -m pip install -r church_build/backend/requirements.txt
+      - name: Real fresh-signature clean and standardized detection tests
+        working-directory: church_build/backend
+        run: python -m pytest tests/test_clamav_worker.py -v --junitxml=../evidence/clamav/tests.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-actual-clamav-fixture-acceptance
+          path: church_build/evidence/clamav/
