@@ -180,7 +180,6 @@ jobs:
           dpkg-deb --field "$package" Version | tee church_build/evidence/clamav/vendor-package-version.txt
           sudo dpkg --install "$package"
           /usr/local/bin/clamscan --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
-          /usr/local/bin/freshclam --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
       - name: Configure FreshClam and fetch official signed databases
         run: |
           set -euo pipefail
@@ -188,6 +187,7 @@ jobs:
           if ! id -u clamav >/dev/null 2>&1; then sudo useradd --system --gid clamav --home-dir /var/lib/clamav --shell /usr/sbin/nologin clamav; fi
           sudo install -d -o clamav -g clamav -m 755 /var/lib/clamav
           printf '%s\n' 'DatabaseOwner clamav' 'DatabaseDirectory /var/lib/clamav' 'DatabaseMirror database.clamav.net' 'DNSDatabaseInfo current.cvd.clamav.net' 'ScriptedUpdates yes' 'TestDatabases yes' 'Bytecode yes' > "$RUNNER_TEMP/freshclam-phase7b.conf"
+          /usr/local/bin/freshclam --config-file="$RUNNER_TEMP/freshclam-phase7b.conf" --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
           if ! timeout 600 sudo /usr/local/bin/freshclam --config-file="$RUNNER_TEMP/freshclam-phase7b.conf" --stdout; then
             echo '::error::Official ClamAV signatures unavailable; actual antivirus acceptance has not passed'
             exit 1
