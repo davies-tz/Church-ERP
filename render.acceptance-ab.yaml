@@ -1,0 +1,16 @@
+# Adoption scope: only Sanctuary Acceptance A-B / srv-dcas96h7lnhs73clmqt0.
+# Existing secrets are preserved by omitting envVars. No database/disk/paid plan.
+services:
+  - type: web
+    name: oneallied-accept-ab-20261206
+    runtime: docker
+    plan: free
+    region: frankfurt
+    repo: https://github.com/davies-tz/Church-ERP
+    branch: codex/phase7b-zip-acceptance-2026-11-13
+    dockerfilePath: ./Dockerfile.phase7b
+    dockerContext: .
+    autoDeployTrigger: "off"
+    domains:
+      - a.oneallied-accept-20261206.duckdns.org
+      - b.oneallied-accept-20261206.duckdns.org

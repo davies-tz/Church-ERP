@@ -1,0 +1,205 @@
+name: Phase 7B ZIP acceptance gates
+on: [push, pull_request]
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env: {POSTGRES_DB: church_erp, POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres}
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres -d church_erp" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      BACKUP_RESTORE_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:5432/church_erp
+      DATABASE_URL: postgresql+asyncpg://church_app:church_app_pw@127.0.0.1:5432/church_erp
+      MINIO_ENDPOINT: 127.0.0.1:9000
+      MINIO_ACCESS_KEY: minio
+      MINIO_SECRET_KEY: minio12345
+      MINIO_SECURE: "false"
+      ENABLE_DEMO_SITE_PREVIEWS: "false"
+      JWT_SECRET: ci-only-please-do-not-reuse
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.24', cache: false}
+      - name: Extract verified source
+        run: |
+          python -c "import hashlib,zipfile; p='Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('.')"
+      - name: Apply verified privacy and accessibility source delta
+        run: python phase7b_overlay.py
+      - name: Install media and backup tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg postgresql-client-16 age
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          command -v age
+          command -v age-keygen
+          age --version
+      - name: Dependencies and offline checks
+        working-directory: church_build
+        run: |
+          python -m pip install -r backend/requirements.txt
+          python scripts/test_phase7b_privacy_regression.py
+          python scripts/test_release_checks.py
+          python scripts/test_public_bulletins.py
+          python scripts/test_church_site_logic.py
+          python scripts/check_sermon_logic.py
+          python scripts/check_design.py
+      - name: Record backend dependency advisory report
+        run: |
+          mkdir -p church_build/evidence/security-audit
+          python -m pip install pip-audit
+          if python -m pip_audit -r church_build/backend/requirements.txt --format json --output church_build/evidence/security-audit/backend.json; then
+            echo 'Backend advisory scan passed'
+          else
+            echo '::warning::Backend advisory scan requires review; inspect security artifact'
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-backend-security-audit
+          path: church_build/evidence/security-audit/
+      - name: Build official MinIO source for isolated storage tests
+        run: |
+          go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
+          mkdir -p /tmp/sanctuary-ci-storage
+          MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio12345 nohup "$(go env GOPATH)/bin/minio" server /tmp/sanctuary-ci-storage --address 127.0.0.1:9000 > /tmp/minio.log 2>&1 &
+          for n in $(seq 1 45); do
+            curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null && exit 0
+            sleep 2
+          done
+          cat /tmp/minio.log
+          exit 1
+      - name: Create non-superuser RLS application role
+        env: {PGPASSWORD: postgres}
+        run: psql -h 127.0.0.1 -U postgres -d church_erp -v ON_ERROR_STOP=1 -f church_build/db/init.sql
+      - name: Migrate and run full backend suite
+        working-directory: church_build/backend
+        run: |
+          alembic upgrade head
+          mkdir -p ../evidence/backend-suite
+          python -m pytest -v --junitxml=../evidence/backend-suite/results.xml
+      - name: Isolated migration rollback and re-upgrade
+        working-directory: church_build/backend
+        run: |
+          alembic downgrade 0020_public_bulletins
+          alembic upgrade head
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-backup-restore-evidence
+          path: church_build/evidence/backup-restore/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-backend-suite-including-real-age
+          path: church_build/evidence/backend-suite/
+  frontend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '22.22.0'}
+      - name: Extract verified source
+        run: |
+          python -c "import hashlib,zipfile; p='Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('.')"
+      - name: Apply verified privacy and accessibility source delta
+        run: python phase7b_overlay.py
+      - name: Install locked dependencies and production build
+        working-directory: church_build/frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Browser contracts with fixtures, not live E2E
+        working-directory: church_build
+        run: |
+          python -m pip install -r scripts/requirements-browser.txt
+          python -m playwright install --with-deps chromium
+          python scripts/test_phase7b_browser.py
+      - name: Install pinned axe-core acceptance engine
+        run: npm install --prefix "$RUNNER_TEMP/phase7b-axe" --no-save --ignore-scripts --no-audit --no-fund axe-core@4.11.0
+      - name: Rendered EN-SW accessibility fixture audit with actual axe-core
+        working-directory: church_build
+        env:
+          AXE_CORE_PATH: ${{ runner.temp }}/phase7b-axe/node_modules/axe-core/axe.min.js
+        run: python scripts/audit_phase7b_accessibility.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-accessibility-axe-4.11
+          path: church_build/evidence/accessibility-audit/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-browser-contracts
+          path: church_build/evidence/browser-contracts/
+  scanner-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLAMAV_REAL_TESTS: "1"
+      CLAMAV_DATABASE_DIR: /var/lib/clamav
+      CLAMSCAN_EXECUTABLE: /usr/local/bin/clamscan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Extract verified source
+        run: |
+          python -c "import hashlib,zipfile; p='Church_ERP_Sanctuary_OS_Phase7B_Oneallied_Bootstrap_v6_2026-11-20.zip'; assert hashlib.sha256(open(p,'rb').read()).hexdigest() == '7319ebd505f03ed142f986f9a3455d65ce413233573e97dbf8554f3b7378f4d8'; zipfile.ZipFile(p).extractall('.')"
+      - name: Apply identical checksum-verified source overlay
+        run: python phase7b_overlay.py
+      - name: Prepare actual scanner evidence
+        run: |
+          mkdir -p church_build/evidence/clamav
+          python -c "import json,pathlib; pathlib.Path('church_build/evidence/clamav/actual-scanner-result.json').write_text(json.dumps({'result':'UNAVAILABLE','scope':'Actual ClamAV fixture acceptance not yet passed','note':'Installation, official-signature update or scanner test must pass before acceptance'}))"
+      - name: Verify and install vendor-signed ClamAV 1.5.5
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg
+          vendor_dir="$RUNNER_TEMP/clamav-vendor"
+          mkdir -p "$vendor_dir"
+          package="$vendor_dir/clamav-1.5.5.linux.x86_64.deb"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 2 https://www.clamav.net/downloads/production/clamav-1.5.5.linux.x86_64.deb --output "$package"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 2 https://www.clamav.net/downloads/production/clamav-1.5.5.linux.x86_64.deb.sig --output "$package.sig"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 2 https://raw.githubusercontent.com/Cisco-Talos/clamav-documentation/main/src/manual/cisco-talos.gpg --output "$vendor_dir/cisco-talos.gpg"
+          export GNUPGHOME="$vendor_dir/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          primary_count=$(gpg --batch --show-keys --with-colons "$vendor_dir/cisco-talos.gpg" | awk -F: '$1=="pub" {n++} END {print n+0}')
+          fingerprint=$(gpg --batch --show-keys --with-colons "$vendor_dir/cisco-talos.gpg" | awk -F: '$1=="fpr" {print $10; exit}')
+          test "$primary_count" = 1
+          test "$fingerprint" = 5BADCA2665EF59DCF8A23D8B707F0DB480836771
+          printf '%s\n' "$fingerprint" > church_build/evidence/clamav/vendor-key-fingerprint.txt
+          gpg --batch --import "$vendor_dir/cisco-talos.gpg"
+          gpg --batch --status-fd=1 --verify "$package.sig" "$package" | tee church_build/evidence/clamav/package-signature-status.txt
+          sha256sum "$package" | awk '{print $1}' > church_build/evidence/clamav/vendor-package-sha256.txt
+          dpkg-deb --field "$package" Version | tee church_build/evidence/clamav/vendor-package-version.txt
+          sudo dpkg --install "$package"
+          /usr/local/bin/clamscan --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
+      - name: Configure FreshClam and fetch official signed databases
+        run: |
+          set -euo pipefail
+          if ! getent group clamav >/dev/null; then sudo groupadd --system clamav; fi
+          if ! id -u clamav >/dev/null 2>&1; then sudo useradd --system --gid clamav --home-dir /var/lib/clamav --shell /usr/sbin/nologin clamav; fi
+          sudo install -d -o clamav -g clamav -m 755 /var/lib/clamav
+          printf '%s\n' 'DatabaseOwner clamav' 'DatabaseDirectory /var/lib/clamav' 'DatabaseMirror database.clamav.net' 'DNSDatabaseInfo current.cvd.clamav.net' 'ScriptedUpdates yes' 'TestDatabases yes' 'Bytecode yes' > "$RUNNER_TEMP/freshclam-phase7b.conf"
+          /usr/local/bin/freshclam --config-file="$RUNNER_TEMP/freshclam-phase7b.conf" --version | grep -E '^ClamAV 1[.]5[.]5(/|$)'
+          if ! timeout 600 sudo /usr/local/bin/freshclam --config-file="$RUNNER_TEMP/freshclam-phase7b.conf" --stdout; then
+            echo '::error::Official ClamAV signatures unavailable; actual antivirus acceptance has not passed'
+            exit 1
+          fi
+          /usr/local/bin/clamscan --database=/var/lib/clamav --version | tee church_build/evidence/clamav/installed-version.txt
+      - name: Install backend test dependencies
+        run: python -m pip install -r church_build/backend/requirements.txt
+      - name: Real fresh-signature clean and standardized detection tests
+        working-directory: church_build/backend
+        run: python -m pytest tests/test_clamav_worker.py -v --junitxml=../evidence/clamav/tests.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase7b-actual-clamav-fixture-acceptance
+          path: church_build/evidence/clamav/
